@@ -33,7 +33,7 @@ Requires JDK 17+ and the Android SDK (platform 35, build-tools 35).
 
 ```sh
 # point Gradle at the SDK (or set ANDROID_HOME)
-echo "sdk.dir=C:\\\\Users\\\\<you>\\\\AppData\\\\Local\\\\Android\\\\Sdk" > local.properties
+echo "sdk.dir=C:/Users/<you>/AppData/Local/Android/Sdk" > local.properties
 ./gradlew assembleDebug
 # APK: app/build/outputs/apk/debug/app-debug.apk
 ```
