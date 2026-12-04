@@ -18,6 +18,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -42,6 +43,7 @@ class MainActivity : Activity() {
     private val typed = StringBuilder()
     private val userTemplates = mutableListOf<Recognizer.Template>()
     private var gestureActive = false
+    private var leadIn = true
     private val prefs by lazy { getSharedPreferences("shakespeare", MODE_PRIVATE) }
 
     /** Spinner entries: null = typing mode, otherwise the character being taught. */
@@ -63,6 +65,7 @@ class MainActivity : Activity() {
         tracer.mode = runCatching { MotionTracer.Mode.valueOf(prefs.getString("mode", "ACCEL")!!) }
             .getOrDefault(MotionTracer.Mode.ACCEL)
         tracer.deadZone = prefs.getFloat("deadZone", 0.6f).toDouble()
+        leadIn = prefs.getBoolean("leadIn", true)
         loadUserTemplates()
         setContentView(buildUi())
         updateModeButton()
@@ -161,6 +164,17 @@ class MainActivity : Activity() {
                 }
             })
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        filterRow.addView(CheckBox(this).apply {
+            text = "Start from center"
+            textSize = 13f
+            isChecked = leadIn
+            setOnCheckedChangeListener { _, checked ->
+                leadIn = checked
+                prefs.edit().putBoolean("leadIn", checked).apply()
+                status.text = if (checked) "Start each letter with a stroke from the center out to the letter's starting point (see Cheat sheet)."
+                else "Start each letter right at its starting point (see Cheat sheet)."
+            }
+        })
         root.addView(filterRow)
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -255,7 +269,7 @@ class MainActivity : Activity() {
             return
         }
 
-        val matches = Recognizer.recognize(trace, Templates.builtIn + userTemplates)
+        val matches = Recognizer.recognize(trace, Templates.builtIn(leadIn) + userTemplates)
         if (matches.isEmpty()) return fail(failQuips.random())
         val best = matches[0]
         android.util.Log.d("ShakeRaw", "GUESS ${matches.take(5).joinToString { "${it.label}=${pct(it.score)}" }}")
@@ -306,14 +320,14 @@ class MainActivity : Activity() {
     private fun hintFor(mode: MotionTracer.Mode) = when (mode) {
         MotionTracer.Mode.ACCEL ->
             "Accelerometer mode: hold the phone upright, screen facing you, and move the WHOLE phone " +
-                "through the air in the letter's shape without tilting it. Big, brisk strokes; stop dead before letting go."
+                "through the air in the letter's shape without tilting it. Big, brisk strokes."
         MotionTracer.Mode.GYRO ->
             "Gyro mode: aim the back camera at a wall like a laser pointer and draw the letter by pointing."
     }
 
     private fun showCheatSheet() {
         val grid = GridLayout(this).apply { columnCount = 4 }
-        for ((c, pts) in Templates.raw) {
+        for ((c, pts) in Templates.shapes(leadIn)) {
             val sv = StrokeView(this).apply {
                 points = pts
                 caption = Templates.label(c)

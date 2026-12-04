@@ -64,7 +64,29 @@ object Templates {
         BACKSPACE to line(100f, 50f, 0f, 50f),
     )
 
-    val builtIn: List<Recognizer.Template> = raw.map { (c, pts) ->
+    /**
+     * The "start from the centre" style: each letter begins with a stroke from the middle of
+     * the letter out to its usual starting point (e.g. L = up, then down, then right).
+     * Space and delete stay plain swipes.
+     */
+    private fun withLeadIn(c: Char, pts: List<Pt>): List<Pt> {
+        if (c == SPACE || c == BACKSPACE) return pts
+        val cx = (pts.minOf { it.x } + pts.maxOf { it.x }) / 2
+        val cy = (pts.minOf { it.y } + pts.maxOf { it.y }) / 2
+        val s = pts.first()
+        return if (kotlin.math.hypot(s.x - cx, s.y - cy) < 15f) pts else listOf(Pt(cx, cy)) + pts
+    }
+
+    private val rawLeadIn: Map<Char, List<Pt>> = raw.mapValues { (c, pts) -> withLeadIn(c, pts) }
+
+    fun shapes(leadIn: Boolean): Map<Char, List<Pt>> = if (leadIn) rawLeadIn else raw
+
+    private val builtInPlain = raw.toTemplates()
+    private val builtInLeadIn = rawLeadIn.toTemplates()
+
+    fun builtIn(leadIn: Boolean): List<Recognizer.Template> = if (leadIn) builtInLeadIn else builtInPlain
+
+    private fun Map<Char, List<Pt>>.toTemplates() = map { (c, pts) ->
         Recognizer.Template(c, Recognizer.normalize(pts)!!, userMade = false)
     }
 }

@@ -200,22 +200,23 @@ class MotionTracer(
             fy[i] = fy[i - 1] + alpha * (w[i].y - fy[i - 1])
         }
 
-        // 2. Dead zone: readings weaker than deadZone become zero; stronger ones are left alone.
-        var first = -1
-        var last = -1
-        for (i in t.indices) {
-            if (hypot(fx[i], fy[i]) < deadZone) {
-                fx[i] = 0.0; fy[i] = 0.0
-            } else {
-                if (first < 0) first = i
-                last = i
-            }
-        }
-        if (first < 0) return emptyList() // never moved hard enough
+        // 2. Find the real strokes, relative to how hard *this* gesture moved: anything above a
+        //    quarter of the peak counts, then widen to the quiet dip just before/after (≤0.25 s).
+        //    That cuts thumb-press jiggle off the ends without losing gentle stroke onsets.
+        val mags = DoubleArray(t.size) { hypot(fx[it], fy[it]) }
+        val peak = mags.max()
+        if (peak < deadZone) return emptyList() // never moved hard enough
+        val thr = max(deadZone, 0.25 * peak)
+        var from = mags.indexOfFirst { it > thr }
+        var to = mags.indexOfLast { it > thr }
+        val f0 = from
+        while (from > 0 && mags[from - 1] < mags[from] && t[f0] - t[from - 1] <= 0.25) from--
+        val l0 = to
+        while (to < t.size - 1 && mags[to + 1] < mags[to] && t[to + 1] - t[l0] <= 0.25) to++
 
-        // 3. Trim any remaining still bits at the ends, keeping a small margin.
-        val from = max(0, first - 2)
-        val to = min(t.size - 1, last + 2)
+        // 3. Dead zone: readings weaker than deadZone become zero; stronger ones are left alone.
+        for (i in t.indices) if (mags[i] < deadZone) { fx[i] = 0.0; fy[i] = 0.0 }
+
         val n = to - from + 1
         if (n < 3) return emptyList()
         val total = t[to] - t[from]
