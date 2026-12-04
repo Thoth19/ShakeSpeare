@@ -61,7 +61,7 @@ class MotionTracer(
     var logging = true
 
     /** Accelerations below this (m/s²) are treated as hand jitter. */
-    var deadZone = 0.6
+    var deadZone = 1.0
 
     // All callbacks arrive on the main thread, the same one that calls our methods: no locking.
     private val samples = ArrayList<Sample>()

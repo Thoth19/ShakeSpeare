@@ -9,7 +9,7 @@ import org.json.JSONObject
  * Settings, taught samples and recognition, shared by the trainer app and the keyboard.
  * Both read and write the same SharedPreferences, so call [reload] when coming to the foreground.
  */
-class ShakeEngine(context: Context) {
+class ShakeEngine(private val context: Context) {
 
     sealed class Outcome {
         class Typed(val char: Char, val score: Float, val fromTaught: Boolean, val runnersUp: List<Recognizer.Match>) : Outcome()
@@ -29,7 +29,7 @@ class ShakeEngine(context: Context) {
         set(value) = prefs.edit().putString("mode", value.name).apply()
 
     var deadZone: Double
-        get() = prefs.getFloat("deadZone", 0.6f).toDouble()
+        get() = prefs.getFloat("deadZone", 1.0f).toDouble()
         set(value) = prefs.edit().putFloat("deadZone", value.toFloat()).apply()
 
     var leadIn: Boolean
@@ -86,7 +86,10 @@ class ShakeEngine(context: Context) {
 
     fun reload() {
         userTemplates.clear()
-        val json = prefs.getString("taught", null) ?: return
+        // First run: start from the bundled samples (the author's own shaking) until you teach your own.
+        val json = prefs.getString("taught", null)
+            ?: runCatching { context.assets.open(DEFAULT_TAUGHT).bufferedReader().use { it.readText() } }.getOrNull()
+            ?: return
         runCatching {
             val arr = JSONArray(json)
             for (i in 0 until arr.length()) {
@@ -120,6 +123,7 @@ class ShakeEngine(context: Context) {
         (0 until a.length() / 2).map { Pt(a.getDouble(2 * it).toFloat(), a.getDouble(2 * it + 1).toFloat()) }
 
     companion object {
+        private const val DEFAULT_TAUGHT = "default_taught.json"
         val FAIL_QUIPS = listOf(
             "Was that a letter or an interpretive dance?",
             "The phone is confused. So is everyone watching.",
