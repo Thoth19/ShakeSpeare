@@ -1,0 +1,97 @@
+package com.example.shakespeare
+
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
+
+/**
+ * A stripped-down "$1 Unistroke Recognizer" (Wobbrock et al.), tweaked for letters:
+ *  - scaling is uniform (so "I" stays a line instead of being stretched into a blob),
+ *  - only small rotations are tried (an upside-down "M" is a "W", after all),
+ *  - stroke direction matters (that's how space and delete differ).
+ */
+object Recognizer {
+    const val N = 64
+    private val ANGLES = floatArrayOf(-20f, -10f, 0f, 10f, 20f)
+
+    data class Template(val label: Char, val points: List<Pt>, val userMade: Boolean)
+    data class Match(val label: Char, val score: Float)
+
+    /** Resample to N points, scale so the larger side is 1, centre on the centroid. */
+    fun normalize(raw: List<Pt>): List<Pt>? {
+        if (raw.size < 2 || pathLength(raw) <= 1e-6f) return null
+        val r = resample(raw, N)
+        val minX = r.minOf { it.x }
+        val maxX = r.maxOf { it.x }
+        val minY = r.minOf { it.y }
+        val maxY = r.maxOf { it.y }
+        val size = max(maxX - minX, maxY - minY)
+        if (size <= 1e-6f) return null
+        val cx = r.sumOf { it.x.toDouble() }.toFloat() / r.size
+        val cy = r.sumOf { it.y.toDouble() }.toFloat() / r.size
+        return r.map { Pt((it.x - cx) / size, (it.y - cy) / size) }
+    }
+
+    /** Best score per label, best first. Score is roughly 0..1. */
+    fun recognize(raw: List<Pt>, templates: List<Template>): List<Match> {
+        val candidate = normalize(raw) ?: return emptyList()
+        val rotations = ANGLES.map { rotate(candidate, it) }
+        val best = HashMap<Char, Float>()
+        for (t in templates) {
+            val d = rotations.minOf { pathDistance(it, t.points) }
+            best[t.label] = min(best[t.label] ?: Float.MAX_VALUE, d)
+        }
+        return best.map { (label, d) -> Match(label, max(0f, 1f - d / 0.5f)) }
+            .sortedByDescending { it.score }
+    }
+
+    private fun dist(a: Pt, b: Pt) = hypot(a.x - b.x, a.y - b.y)
+
+    private fun pathLength(pts: List<Pt>): Float {
+        var len = 0f
+        for (i in 1 until pts.size) len += dist(pts[i - 1], pts[i])
+        return len
+    }
+
+    private fun resample(pts: List<Pt>, n: Int): List<Pt> {
+        val interval = pathLength(pts) / (n - 1)
+        val src = pts.toMutableList()
+        val out = mutableListOf(src[0])
+        var acc = 0f
+        var i = 1
+        while (i < src.size) {
+            val a = src[i - 1]
+            val b = src[i]
+            val d = dist(a, b)
+            if (d > 0f && acc + d >= interval) {
+                val t = (interval - acc) / d
+                val q = Pt(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))
+                out.add(q)
+                src.add(i, q) // q becomes the start of the next segment
+                acc = 0f
+            } else {
+                acc += d
+            }
+            i++
+        }
+        while (out.size < n) out.add(src.last())
+        return out.take(n)
+    }
+
+    private fun rotate(pts: List<Pt>, deg: Float): List<Pt> {
+        if (deg == 0f) return pts
+        val r = Math.toRadians(deg.toDouble())
+        val c = cos(r).toFloat()
+        val s = sin(r).toFloat()
+        return pts.map { Pt(it.x * c - it.y * s, it.x * s + it.y * c) }
+    }
+
+    private fun pathDistance(a: List<Pt>, b: List<Pt>): Float {
+        val n = min(a.size, b.size)
+        var sum = 0f
+        for (i in 0 until n) sum += dist(a[i], b[i])
+        return sum / n
+    }
+}
