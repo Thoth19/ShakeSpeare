@@ -1,4 +1,4 @@
-package com.example.shakespeare
+package io.github.thoth19.shakespeare
 
 import kotlin.math.cos
 import kotlin.math.sin

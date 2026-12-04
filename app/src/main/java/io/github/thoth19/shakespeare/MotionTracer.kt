@@ -1,4 +1,4 @@
-package com.example.shakespeare
+package io.github.thoth19.shakespeare
 
 import android.content.Context
 import android.hardware.Sensor

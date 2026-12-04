@@ -1,4 +1,4 @@
-package com.example.shakespeare
+package io.github.thoth19.shakespeare
 
 import android.annotation.SuppressLint
 import android.app.Activity

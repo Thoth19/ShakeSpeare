@@ -66,6 +66,21 @@ Enable **Developer options** (Settings → About phone → tap *Build number* 7 
 
 Or copy the APK to the phone and open it (allow "install unknown apps" when asked).
 
+### Release builds (for sharing)
+
+Release APKs are signed with a key that never goes in the repo. Put a `keystore.properties`
+(gitignored) in the project root:
+
+```properties
+storeFile=C:/path/to/shakespeare-release.jks
+storePassword=...
+keyAlias=shakespeare
+keyPassword=...
+```
+
+then `./gradlew assembleRelease` → `app/build/outputs/apk/release/app-release.apk`. Always sign
+updates with the same key, or Android will refuse to install them over the old version.
+
 ## Code tour
 
 | File | What it does |
