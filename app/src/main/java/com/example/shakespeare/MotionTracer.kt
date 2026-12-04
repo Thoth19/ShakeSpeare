@@ -25,9 +25,12 @@ import kotlin.math.min
  *      the sensor would otherwise miss the start of the first stroke);
  *    - after release we keep recording until the phone actually stops (or a timeout).
  *   Remaining drift is removed by forcing the velocity to end at zero.
- *   Wrists twist while drawing, which would mix "sideways" and "up" in the phone's own axes,
- *   so each reading is rotated (using the game rotation vector) back into the frame the phone
- *   had at the start of the gesture.
+ *   (Undoing wrist twist with the rotation vector was tried and didn't help; the
+ *   tilt-compensated values are still logged for analysis.)
+ *
+ * Besides the trace, each gesture yields a "signal": its trimmed, normalized acceleration
+ * (or rotation-rate) sequence. Matching signals against the user's own taught samples works
+ * far better than reconstructing a path, because no integration errors pile up.
  *
  * GYRO: the "cheat" way. Treat the phone like a laser pointer aimed out the back camera and
  *   integrate the rotation rate once, over exactly the time the button is held.
@@ -38,6 +41,8 @@ class MotionTracer(
 ) : SensorEventListener {
 
     enum class Mode { ACCEL, GYRO }
+
+    class Gesture(val trace: List<Pt>, val signal: List<Pt>?, val mode: Mode)
     private enum class State { IDLE, RECORDING, FINISHING }
 
     /** x/y are in device axes; world/rot (accel mode, when orientation is known) allow undoing tilt. */
@@ -61,7 +66,7 @@ class MotionTracer(
     private var state = State.IDLE
     private var pressNs = 0L
     private var releaseNs = 0L
-    private var onDone: ((List<Pt>) -> Unit)? = null
+    private var onDone: ((Gesture) -> Unit)? = null
     private var latestRot: FloatArray? = null
 
     val busy get() = state != State.IDLE
@@ -109,7 +114,7 @@ class MotionTracer(
     }
 
     /** Ends the gesture; [done] gets the trace once the phone has settled (accel) or right away (gyro). */
-    fun finish(done: (List<Pt>) -> Unit) {
+    fun finish(done: (Gesture) -> Unit) {
         if (state != State.RECORDING) return
         releaseNs = SystemClock.elapsedRealtimeNanos()
         onDone = done
@@ -155,7 +160,7 @@ class MotionTracer(
         handler.removeCallbacksAndMessages(null)
         val w = window()
         logRaw(w)
-        val result = trace(w)
+        val result = Gesture(trace(w), signal(w), mode)
         val cb = onDone
         onDone = null
         state = State.IDLE
@@ -240,21 +245,46 @@ class MotionTracer(
         return worst
     }
 
-    private fun integrateAccel(w: List<Sample>): List<Pt> {
-        if (w.size < 3) return emptyList()
-        val t = DoubleArray(w.size) { (w[it].t - w[0].t) / 1e9 }
-        val (ix, iy) = planar(w)
-
-        // 1. Low-pass (exponential moving average, ~30 ms) to smooth out tiny vibrations.
+    /** Device-axis x/y smoothed with an exponential moving average (~30 ms). */
+    private fun lowPassed(w: List<Sample>): Pair<DoubleArray, DoubleArray> {
         val tau = 0.03
         val fx = DoubleArray(w.size)
         val fy = DoubleArray(w.size)
-        fx[0] = ix[0]; fy[0] = iy[0]
+        if (w.isEmpty()) return fx to fy
+        fx[0] = w[0].x; fy[0] = w[0].y
         for (i in 1 until w.size) {
-            val alpha = (t[i] - t[i - 1]) / (tau + t[i] - t[i - 1])
-            fx[i] = fx[i - 1] + alpha * (ix[i] - fx[i - 1])
-            fy[i] = fy[i - 1] + alpha * (iy[i] - fy[i - 1])
+            val dt = (w[i].t - w[i - 1].t) / 1e9
+            val alpha = dt / (tau + dt)
+            fx[i] = fx[i - 1] + alpha * (w[i].x - fx[i - 1])
+            fy[i] = fy[i - 1] + alpha * (w[i].y - fy[i - 1])
         }
+        return fx to fy
+    }
+
+    /** The gesture's motion fingerprint: sensor x/y over the active part, resampled and scaled to ±1. */
+    private fun signal(w: List<Sample>): List<Pt>? {
+        if (w.size < 3) return null
+        val (fx, fy) = if (mode == Mode.ACCEL) lowPassed(w)
+        else DoubleArray(w.size) { w[it].x } to DoubleArray(w.size) { w[it].y }
+        val mags = DoubleArray(w.size) { hypot(fx[it], fy[it]) }
+        val floor = if (mode == Mode.ACCEL) deadZone else 0.3
+        val peak = mags.max()
+        if (peak < floor) return null
+        val thr = max(floor, 0.25 * peak)
+        val from = mags.indexOfFirst { it > thr }
+        val to = mags.indexOfLast { it > thr }
+        if (to - from < 2) return null
+        val r = Recognizer.resampleTo((from..to).map { Pt(fx[it].toFloat(), fy[it].toFloat()) }) ?: return null
+        val s = r.maxOf { max(kotlin.math.abs(it.x), kotlin.math.abs(it.y)) }
+        if (s <= 0f) return null
+        return r.map { Pt(it.x / s, it.y / s) }
+    }
+
+    private fun integrateAccel(w: List<Sample>): List<Pt> {
+        if (w.size < 3) return emptyList()
+        val t = DoubleArray(w.size) { (w[it].t - w[0].t) / 1e9 }
+        // 1. Low-pass to smooth out tiny vibrations.
+        val (fx, fy) = lowPassed(w)
 
         // 2. Find the real strokes, relative to how hard *this* gesture moved: anything above a
         //    quarter of the peak counts, then widen to the quiet dip just before/after (≤0.25 s).

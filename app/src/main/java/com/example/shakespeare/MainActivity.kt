@@ -249,35 +249,46 @@ class MainActivity : Activity() {
         if (!gestureActive) return
         gestureActive = false
         holdButton.text = "…"
-        tracer.finish { trace ->
+        tracer.finish { g ->
             holdButton.text = HOLD_TEXT
-            traceView.points = trace
-            handleTrace(trace)
+            traceView.points = g.trace
+            handleGesture(g)
         }
     }
 
-    private fun handleTrace(trace: List<Pt>) {
+    private fun handleGesture(g: MotionTracer.Gesture) {
+        val trace = g.trace
         val teaching = teachChoices[teachSpinner.selectedItemPosition]
         if (teaching != null) {
             val norm = Recognizer.normalize(trace) ?: return fail("Too tiny to learn from. Bigger!")
-            userTemplates += Recognizer.Template(teaching, norm, userMade = true)
+            if (g.signal == null) return fail("Too gentle to learn from. Bigger!")
+            userTemplates += Recognizer.Template(teaching, norm, userMade = true, signal = g.signal, mode = g.mode.name)
             saveUserTemplates()
-            val count = userTemplates.count { it.label == teaching }
-            status.text = "Learned ${Templates.label(teaching)} (sample #$count). " +
-                "Do it again a few times, or pick another letter. Switch back to ✍ Typing when done."
+            val count = userTemplates.count { it.label == teaching && it.mode == g.mode.name }
+            status.text = "Learned ${Templates.label(teaching)} (sample #$count for this mode). " +
+                "3 samples per letter works well. Switch back to ✍ Typing when done."
             holdButton.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
             return
         }
 
+        // 1. Your own taught samples, matched by motion fingerprint (by far the most reliable).
+        val taught = userTemplates.filter { it.signal != null && it.mode == g.mode.name }
+        val sig = g.signal?.let { Recognizer.matchSignal(it, taught) }
+        android.util.Log.d("ShakeRaw", "SIGNAL ${sig?.let { "${it.first}=%.3f".format(it.second) } ?: "-"}")
+        if (sig != null && sig.second < Recognizer.SIGNAL_MATCH) {
+            type(sig.first)
+            val score = 1f - sig.second / (2 * Recognizer.SIGNAL_MATCH)
+            status.text = "Read: ${Templates.label(sig.first)} (${pct(score)}), matched your taught samples."
+            holdButton.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            return
+        }
+
+        // 2. Otherwise fall back to comparing the reconstructed path with the built-in shapes.
         val matches = Recognizer.recognize(trace, Templates.builtIn(leadIn) + userTemplates)
         if (matches.isEmpty()) return fail(failQuips.random())
         val best = matches[0]
         android.util.Log.d("ShakeRaw", "GUESS ${matches.take(5).joinToString { "${it.label}=${pct(it.score)}" }}")
-        when (best.label) {
-            Templates.BACKSPACE -> if (typed.isNotEmpty()) typed.setLength(typed.length - 1)
-            else -> typed.append(best.label)
-        }
-        updateOutput()
+        type(best.label)
 
         val runnersUp = matches.drop(1).take(3).joinToString("  ") { "${Templates.label(it.label)} ${pct(it.score)}" }
         val verdict = when {
@@ -288,6 +299,14 @@ class MainActivity : Activity() {
         }
         status.text = "Read: ${Templates.label(best.label)} (${pct(best.score)}). $verdict\nAlso maybe: $runnersUp"
         holdButton.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+    }
+
+    private fun type(c: Char) {
+        when (c) {
+            Templates.BACKSPACE -> if (typed.isNotEmpty()) typed.setLength(typed.length - 1)
+            else -> typed.append(c)
+        }
+        updateOutput()
     }
 
     private fun fail(message: String) {
@@ -381,7 +400,13 @@ class MainActivity : Activity() {
         for (t in userTemplates) {
             val pts = JSONArray()
             for (p in t.points) { pts.put(p.x.toDouble()); pts.put(p.y.toDouble()) }
-            arr.put(JSONObject().put("l", t.label.toString()).put("p", pts))
+            val o = JSONObject().put("l", t.label.toString()).put("p", pts)
+            t.signal?.let { sig ->
+                val sa = JSONArray()
+                for (p in sig) { sa.put(p.x.toDouble()); sa.put(p.y.toDouble()) }
+                o.put("s", sa).put("m", t.mode)
+            }
+            arr.put(o)
         }
         prefs.edit().putString("taught", arr.toString()).apply()
     }
@@ -392,12 +417,17 @@ class MainActivity : Activity() {
             val arr = JSONArray(json)
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
-                val p = o.getJSONArray("p")
-                val pts = (0 until p.length() / 2).map { Pt(p.getDouble(2 * it).toFloat(), p.getDouble(2 * it + 1).toFloat()) }
-                userTemplates += Recognizer.Template(o.getString("l")[0], pts, userMade = true)
+                val pts = readPts(o.getJSONArray("p"))
+                val sig = o.optJSONArray("s")?.let { readPts(it) }
+                userTemplates += Recognizer.Template(
+                    o.getString("l")[0], pts, userMade = true, signal = sig, mode = o.optString("m").ifEmpty { null },
+                )
             }
         }
     }
+
+    private fun readPts(a: JSONArray) =
+        (0 until a.length() / 2).map { Pt(a.getDouble(2 * it).toFloat(), a.getDouble(2 * it + 1).toFloat()) }
 
     companion object {
         private const val HOLD_TEXT = "HOLD to draw a letter\n(or hold volume-down)"

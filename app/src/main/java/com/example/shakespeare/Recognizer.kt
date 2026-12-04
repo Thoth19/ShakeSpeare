@@ -20,7 +20,27 @@ object Recognizer {
     const val N = 64
     private val ANGLES = floatArrayOf(-20f, -10f, 0f, 10f, 20f)
 
-    data class Template(val label: Char, val points: List<Pt>, val userMade: Boolean)
+    /**
+     * [points]: normalized trace. [signal]/[mode]: for taught samples, the motion fingerprint and
+     * the sensor mode it was recorded in (null for built-ins and for samples taught by old versions).
+     */
+    data class Template(
+        val label: Char,
+        val points: List<Pt>,
+        val userMade: Boolean,
+        val signal: List<Pt>? = null,
+        val mode: String? = null,
+    )
+
+    /** Signal distances below this mean "that's the same gesture as a taught sample". */
+    const val SIGNAL_MATCH = 0.17f
+
+    /** Nearest taught sample by motion fingerprint, as (label, distance), or null. */
+    fun matchSignal(signal: List<Pt>, taught: List<Template>): Pair<Char, Float>? =
+        taught.mapNotNull { t -> t.signal?.let { t.label to dtwDistance(signal, it) } }.minByOrNull { it.second }
+
+    fun resampleTo(pts: List<Pt>, n: Int = N): List<Pt>? =
+        if (pts.size < 2 || pathLength(pts) <= 1e-6f) null else resample(pts, n)
     data class Match(val label: Char, val score: Float)
 
     /** Resample to N points, scale so the larger side is 1, centre on the centroid. */
