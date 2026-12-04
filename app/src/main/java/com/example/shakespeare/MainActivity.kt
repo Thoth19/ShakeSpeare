@@ -3,11 +3,11 @@ package com.example.shakespeare
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
+import android.content.Intent
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
@@ -16,6 +16,8 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
+import android.view.inputmethod.InputMethodManager
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -25,48 +27,38 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
-import android.widget.Toast
-import org.json.JSONArray
-import org.json.JSONObject
 import kotlin.math.roundToInt
 
+/** The trainer / playground: teach letters, test them, and set up the keyboard. */
 class MainActivity : Activity() {
 
+    private lateinit var engine: ShakeEngine
     private lateinit var tracer: MotionTracer
     private lateinit var output: TextView
     private lateinit var status: TextView
     private lateinit var traceView: StrokeView
     private lateinit var holdButton: Button
     private lateinit var modeButton: Button
+    private lateinit var forgetButton: Button
     private lateinit var teachSpinner: Spinner
+    private lateinit var teachAdapter: ArrayAdapter<String>
 
     private val typed = StringBuilder()
-    private val userTemplates = mutableListOf<Recognizer.Template>()
     private var gestureActive = false
-    private var leadIn = true
-    private val prefs by lazy { getSharedPreferences("shakespeare", MODE_PRIVATE) }
 
     /** Spinner entries: null = typing mode, otherwise the character being taught. */
     private val teachChoices: List<Char?> =
         listOf<Char?>(null) + ('A'..'Z').toList() + listOf(Templates.SPACE, Templates.BACKSPACE)
 
-    private val failQuips = listOf(
-        "Was that a letter or an interpretive dance?",
-        "The phone is confused. So is everyone watching.",
-        "Nothing detected. Shake with more conviction.",
-        "Too subtle. This is not the time for subtlety.",
-    )
+    private val teaching get() = teachChoices[teachSpinner.selectedItemPosition]
 
     private val Int.dp get() = (this * resources.displayMetrics.density).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        engine = ShakeEngine(this).apply { logging = true }
         tracer = MotionTracer(this) { live -> traceView.points = live }
-        tracer.mode = runCatching { MotionTracer.Mode.valueOf(prefs.getString("mode", "ACCEL")!!) }
-            .getOrDefault(MotionTracer.Mode.ACCEL)
-        tracer.deadZone = prefs.getFloat("deadZone", 0.6f).toDouble()
-        leadIn = prefs.getBoolean("leadIn", true)
-        loadUserTemplates()
+        engine.applyTo(tracer)
         setContentView(buildUi())
         updateModeButton()
         updateOutput()
@@ -76,6 +68,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        engine.reload()
+        refreshTeachLabels()
         tracer.startListening()
     }
 
@@ -134,12 +128,14 @@ class MainActivity : Activity() {
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         modeButton = smallButton("") { toggleMode() }
         row1.addView(modeButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        teachAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, mutableListOf<String>())
+            .also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
         teachSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_item,
-                teachChoices.map { if (it == null) "✍ Typing" else "Teach: ${Templates.label(it)}" },
-            ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+            adapter = teachAdapter
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) = updateForgetButton()
+                override fun onNothingSelected(p: AdapterView<*>?) = Unit
+            }
         }
         row1.addView(teachSpinner, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         root.addView(row1, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = 8.dp })
@@ -159,29 +155,27 @@ class MainActivity : Activity() {
                     showFilter()
                 }
                 override fun onStartTrackingTouch(sb: SeekBar) = Unit
-                override fun onStopTrackingTouch(sb: SeekBar) {
-                    prefs.edit().putFloat("deadZone", tracer.deadZone.toFloat()).apply()
-                }
+                override fun onStopTrackingTouch(sb: SeekBar) { engine.deadZone = tracer.deadZone }
             })
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         filterRow.addView(CheckBox(this).apply {
             text = "Start from center"
             textSize = 13f
-            isChecked = leadIn
+            isChecked = engine.leadIn
             setOnCheckedChangeListener { _, checked ->
-                leadIn = checked
-                prefs.edit().putBoolean("leadIn", checked).apply()
-                status.text = if (checked) "Start each letter with a stroke from the center out to the letter's starting point (see Cheat sheet)."
-                else "Start each letter right at its starting point (see Cheat sheet)."
+                engine.leadIn = checked
+                status.text = if (checked) "Built-in shapes start with a stroke from the center out to the letter's starting point (see Cheat sheet)."
+                else "Built-in shapes start right at the letter's starting point (see Cheat sheet)."
             }
         })
         root.addView(filterRow)
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row2.addView(smallButton("Cheat sheet") { showCheatSheet() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        row2.addView(smallButton("Copy") { copyText() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         row2.addView(smallButton("Clear") { typed.clear(); updateOutput() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        row2.addView(smallButton("Forget taught") { confirmForget() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        forgetButton = smallButton("Forget all") { confirmForget() }
+        row2.addView(forgetButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        row2.addView(smallButton("⌨ Keyboard") { showKeyboardSetup() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         root.addView(row2)
 
         holdButton = Button(this).apply {
@@ -201,6 +195,26 @@ class MainActivity : Activity() {
         textSize = 13f
         isAllCaps = false
         setOnClickListener { onClick() }
+    }
+
+    /** Dropdown labels show how many samples each letter has in the current mode. */
+    private fun refreshTeachLabels() {
+        val keep = teachSpinner.selectedItemPosition.coerceAtLeast(0)
+        teachAdapter.clear()
+        teachAdapter.addAll(teachChoices.map { c ->
+            if (c == null) "✍ Typing (${engine.taughtTotal(tracer.mode)} taught)"
+            else {
+                val n = engine.taughtCount(c, tracer.mode)
+                "Teach: ${Templates.label(c)}" + if (n > 0) "  ($n)" else ""
+            }
+        })
+        teachSpinner.setSelection(keep)
+        updateForgetButton()
+    }
+
+    private fun updateForgetButton() {
+        val c = teaching
+        forgetButton.text = if (c == null) "Forget all" else "Forget ${Templates.label(c).substringBefore(' ')}"
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -257,61 +271,39 @@ class MainActivity : Activity() {
     }
 
     private fun handleGesture(g: MotionTracer.Gesture) {
-        val trace = g.trace
-        val teaching = teachChoices[teachSpinner.selectedItemPosition]
-        if (teaching != null) {
-            val norm = Recognizer.normalize(trace) ?: return fail("Too tiny to learn from. Bigger!")
-            if (g.signal == null) return fail("Too gentle to learn from. Bigger!")
-            userTemplates += Recognizer.Template(teaching, norm, userMade = true, signal = g.signal, mode = g.mode.name)
-            saveUserTemplates()
-            val count = userTemplates.count { it.label == teaching && it.mode == g.mode.name }
-            status.text = "Learned ${Templates.label(teaching)} (sample #$count for this mode). " +
-                "3 samples per letter works well. Switch back to ✍ Typing when done."
-            holdButton.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            return
+        val c = teaching
+        val outcome = if (c != null) engine.teach(c, g) else engine.recognize(g, fallback = true)
+        when (outcome) {
+            is ShakeEngine.Outcome.Learned -> {
+                status.text = "Learned ${Templates.label(outcome.char)} (sample #${outcome.count} for this mode). " +
+                    "3 samples per letter works well. Switch back to ✍ Typing when done."
+                refreshTeachLabels()
+                holdButton.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            }
+            is ShakeEngine.Outcome.Typed -> {
+                when (outcome.char) {
+                    Templates.BACKSPACE -> if (typed.isNotEmpty()) typed.setLength(typed.length - 1)
+                    else -> typed.append(outcome.char)
+                }
+                updateOutput()
+                status.text = if (outcome.fromTaught) {
+                    "Read: ${Templates.label(outcome.char)} (${pct(outcome.score)}), matched your taught samples."
+                } else {
+                    val verdict = when {
+                        outcome.score > 0.75f -> "Nailed it?"
+                        outcome.score > 0.5f -> "Probably."
+                        else -> "Wild guess, honestly."
+                    }
+                    "Read: ${Templates.label(outcome.char)} (${pct(outcome.score)}) from the built-in shapes. $verdict\n" +
+                        "Also maybe: " + outcome.runnersUp.joinToString("  ") { "${Templates.label(it.label)} ${pct(it.score)}" }
+                }
+                holdButton.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            }
+            is ShakeEngine.Outcome.Failed -> {
+                status.text = outcome.message
+                holdButton.performHapticFeedback(HapticFeedbackConstants.REJECT)
+            }
         }
-
-        // 1. Your own taught samples, matched by motion fingerprint (by far the most reliable).
-        val taught = userTemplates.filter { it.signal != null && it.mode == g.mode.name }
-        val sig = g.signal?.let { Recognizer.matchSignal(it, taught) }
-        android.util.Log.d("ShakeRaw", "SIGNAL ${sig?.let { "${it.first}=%.3f".format(it.second) } ?: "-"}")
-        if (sig != null && sig.second < Recognizer.SIGNAL_MATCH) {
-            type(sig.first)
-            val score = 1f - sig.second / (2 * Recognizer.SIGNAL_MATCH)
-            status.text = "Read: ${Templates.label(sig.first)} (${pct(score)}), matched your taught samples."
-            holdButton.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            return
-        }
-
-        // 2. Otherwise fall back to comparing the reconstructed path with the built-in shapes.
-        val matches = Recognizer.recognize(trace, Templates.builtIn(leadIn) + userTemplates)
-        if (matches.isEmpty()) return fail(failQuips.random())
-        val best = matches[0]
-        android.util.Log.d("ShakeRaw", "GUESS ${matches.take(5).joinToString { "${it.label}=${pct(it.score)}" }}")
-        type(best.label)
-
-        val runnersUp = matches.drop(1).take(3).joinToString("  ") { "${Templates.label(it.label)} ${pct(it.score)}" }
-        val verdict = when {
-            best.score > 0.75f -> "Nailed it."
-            best.score > 0.5f -> "Probably."
-            best.score > 0.3f -> "Squinting…"
-            else -> "Wild guess, honestly."
-        }
-        status.text = "Read: ${Templates.label(best.label)} (${pct(best.score)}). $verdict\nAlso maybe: $runnersUp"
-        holdButton.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-    }
-
-    private fun type(c: Char) {
-        when (c) {
-            Templates.BACKSPACE -> if (typed.isNotEmpty()) typed.setLength(typed.length - 1)
-            else -> typed.append(c)
-        }
-        updateOutput()
-    }
-
-    private fun fail(message: String) {
-        status.text = message
-        holdButton.performHapticFeedback(HapticFeedbackConstants.REJECT)
     }
 
     private fun pct(score: Float) = "${(score * 100).toInt()}%"
@@ -324,8 +316,9 @@ class MainActivity : Activity() {
 
     private fun toggleMode() {
         tracer.mode = if (tracer.mode == MotionTracer.Mode.ACCEL) MotionTracer.Mode.GYRO else MotionTracer.Mode.ACCEL
-        prefs.edit().putString("mode", tracer.mode.name).apply()
+        engine.mode = tracer.mode
         updateModeButton()
+        refreshTeachLabels()
         status.text = hintFor(tracer.mode)
     }
 
@@ -339,14 +332,30 @@ class MainActivity : Activity() {
     private fun hintFor(mode: MotionTracer.Mode) = when (mode) {
         MotionTracer.Mode.ACCEL ->
             "Accelerometer mode: hold the phone upright, screen facing you, and move the WHOLE phone " +
-                "through the air in the letter's shape without tilting it. Big, brisk strokes."
+                "through the air in the letter's shape. Teach each letter 3 times for best results."
         MotionTracer.Mode.GYRO ->
             "Gyro mode: aim the back camera at a wall like a laser pointer and draw the letter by pointing."
     }
 
+    private fun showKeyboardSetup() {
+        AlertDialog.Builder(this)
+            .setTitle("Use ShakeSpeare as a keyboard")
+            .setMessage(
+                "1. Tap \"Open settings\" and turn on ShakeSpeare.\n" +
+                    "2. In any text box, tap the keyboard icon in the navigation bar (or \"Switch keyboard\" here) and pick ShakeSpeare.\n\n" +
+                    "The keyboard types letters you've taught here (in the current mode). Use 🌐 on it to switch back.\n\n" +
+                    "Android will warn that a keyboard can collect what you type. ShakeSpeare has no internet " +
+                    "access and the keyboard doesn't log anything."
+            )
+            .setPositiveButton("Open settings") { _, _ -> startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+            .setNeutralButton("Switch keyboard") { _, _ -> getSystemService(InputMethodManager::class.java).showInputMethodPicker() }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
     private fun showCheatSheet() {
         val grid = GridLayout(this).apply { columnCount = 4 }
-        for ((c, pts) in Templates.shapes(leadIn)) {
+        for ((c, pts) in Templates.shapes(engine.leadIn)) {
             val sv = StrokeView(this).apply {
                 points = pts
                 caption = Templates.label(c)
@@ -362,8 +371,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(16.dp, 8.dp, 16.dp, 8.dp)
             addView(TextView(this@MainActivity).apply {
-                text = "Start at the green dot and draw in one stroke. Direction matters!\n" +
-                    "If a letter never works, use Teach mode to record your own version."
+                text = "Built-in shapes, used for letters you haven't taught. Start at the green dot.\n" +
+                    "Taught letters can be drawn however you like, as long as you're consistent."
                 setPadding(0, 0, 0, 8.dp)
             })
             addView(grid)
@@ -375,59 +384,20 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun copyText() {
-        val cm = getSystemService(ClipboardManager::class.java)
-        cm.setPrimaryClip(ClipData.newPlainText("ShakeSpeare", typed.toString()))
-        Toast.makeText(this, "Copied your masterpiece", Toast.LENGTH_SHORT).show()
-    }
-
     private fun confirmForget() {
+        val c = teaching
+        val what = if (c == null) "ALL taught samples (every letter, both modes)"
+        else "the ${engine.taughtCount(c, tracer.mode)} taught samples of ${Templates.label(c)} in this mode"
         AlertDialog.Builder(this)
-            .setMessage("Forget all ${userTemplates.size} taught samples?")
+            .setMessage("Forget $what?")
             .setPositiveButton("Forget") { _, _ ->
-                userTemplates.clear()
-                saveUserTemplates()
-                status.text = "Forgot everything you taught me."
+                val n = engine.forget(c, tracer.mode)
+                status.text = "Forgot $n sample(s)."
+                refreshTeachLabels()
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
-
-    // ---------------------------------------------------------------- persistence
-
-    private fun saveUserTemplates() {
-        val arr = JSONArray()
-        for (t in userTemplates) {
-            val pts = JSONArray()
-            for (p in t.points) { pts.put(p.x.toDouble()); pts.put(p.y.toDouble()) }
-            val o = JSONObject().put("l", t.label.toString()).put("p", pts)
-            t.signal?.let { sig ->
-                val sa = JSONArray()
-                for (p in sig) { sa.put(p.x.toDouble()); sa.put(p.y.toDouble()) }
-                o.put("s", sa).put("m", t.mode)
-            }
-            arr.put(o)
-        }
-        prefs.edit().putString("taught", arr.toString()).apply()
-    }
-
-    private fun loadUserTemplates() {
-        val json = prefs.getString("taught", null) ?: return
-        runCatching {
-            val arr = JSONArray(json)
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val pts = readPts(o.getJSONArray("p"))
-                val sig = o.optJSONArray("s")?.let { readPts(it) }
-                userTemplates += Recognizer.Template(
-                    o.getString("l")[0], pts, userMade = true, signal = sig, mode = o.optString("m").ifEmpty { null },
-                )
-            }
-        }
-    }
-
-    private fun readPts(a: JSONArray) =
-        (0 until a.length() / 2).map { Pt(a.getDouble(2 * it).toFloat(), a.getDouble(2 * it + 1).toFloat()) }
 
     companion object {
         private const val HOLD_TEXT = "HOLD to draw a letter\n(or hold volume-down)"

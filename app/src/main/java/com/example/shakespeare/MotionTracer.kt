@@ -57,6 +57,9 @@ class MotionTracer(
             if (listening) { stopListening(); startListening() }
         }
 
+    /** Dump raw samples to logcat for analysis (the trainer only; never the keyboard). */
+    var logging = true
+
     /** Accelerations below this (m/s²) are treated as hand jitter. */
     var deadZone = 0.6
 
@@ -159,7 +162,7 @@ class MotionTracer(
     private fun finalizeGesture() {
         handler.removeCallbacksAndMessages(null)
         val w = window()
-        logRaw(w)
+        if (logging) logRaw(w)
         val result = Gesture(trace(w), signal(w), mode)
         val cb = onDone
         onDone = null

@@ -27,6 +27,23 @@ used next to the built-in shapes. This helps a lot in accelerometer mode, becaus
 accelerometer traces look nothing like the ideal letters. The **Cheat sheet** button shows
 the built-in shapes; start at the green dot.
 
+## Using it as a keyboard
+
+ShakeSpeare also works as a system keyboard (an Android input method), so you can shake-type
+into any app.
+
+1. In the app, tap **⌨ Keyboard → Open settings** and turn on ShakeSpeare. Android warns
+   that keyboards can collect what you type. The app has no internet permission, and the
+   keyboard never writes to the debug log.
+2. In any text field, switch keyboards (the keyboard icon in the navigation bar) and pick ShakeSpeare.
+3. Hold the pad (or volume-down), shake a letter, and let go. Letters are typed lowercase:
+   ⇧ does one capital, tap again for caps lock. 🌐 switches back to your normal keyboard.
+
+The keyboard only types letters you've **taught** in the app, in the current mode. Taught
+letters are matched by their acceleration "fingerprint", which is far more reliable than
+the built-in shapes. If you haven't taught anything, it falls back to guessing from the
+built-in shapes.
+
 ## Building
 
 Requires JDK 17+ and the Android SDK (platform 35, build-tools 35).
