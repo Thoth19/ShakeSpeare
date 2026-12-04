@@ -5,6 +5,9 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Records motion while a gesture is held and turns it into a 2D trace (screen coords, y down).
@@ -76,26 +79,65 @@ class MotionTracer(
         Mode.GYRO -> integrateGyro()
     }
 
+    /** Accelerations below this (m/s²) are treated as hand jitter and ignored. */
+    var deadZone = 0.6
+
     private fun integrateAccel(): List<Pt> {
-        val n = t.size
+        if (t.size < 3) return emptyList()
+
+        // 1. Low-pass (exponential moving average, ~50 ms) to smooth out tiny vibrations.
+        val tau = 0.05
+        val fx = DoubleArray(t.size)
+        val fy = DoubleArray(t.size)
+        fx[0] = sx[0]; fy[0] = sy[0]
+        for (i in 1 until t.size) {
+            val dt = t[i] - t[i - 1]
+            val alpha = dt / (tau + dt)
+            fx[i] = fx[i - 1] + alpha * (sx[i] - fx[i - 1])
+            fy[i] = fy[i - 1] + alpha * (sy[i] - fy[i - 1])
+        }
+
+        // 2. Soft dead zone: shrink every reading by deadZone, so gentle wobbles become zero
+        //    but there's no sudden jump at the threshold.
+        val ax = DoubleArray(t.size)
+        val ay = DoubleArray(t.size)
+        var first = -1
+        var last = -1
+        for (i in t.indices) {
+            val m = hypot(fx[i], fy[i])
+            if (m > deadZone) {
+                val k = (m - deadZone) / m
+                ax[i] = fx[i] * k
+                ay[i] = fy[i] * k
+                if (first < 0) first = i
+                last = i
+            }
+        }
+        if (first < 0) return emptyList() // never moved hard enough
+
+        // 3. Trim the still bits at the start and end (thumb press / release), keeping a small margin.
+        val from = max(0, first - 2)
+        val to = min(t.size - 1, last + 2)
+        val n = to - from + 1
         if (n < 3) return emptyList()
-        val total = t[n - 1] - t[0]
+        val tt = DoubleArray(n) { t[from + it] }
+        val total = tt[n - 1] - tt[0]
         if (total <= 0.0) return emptyList()
 
         // Acceleration -> velocity (trapezoid rule).
         val vx = DoubleArray(n)
         val vy = DoubleArray(n)
         for (i in 1 until n) {
-            val dt = t[i] - t[i - 1]
-            vx[i] = vx[i - 1] + 0.5 * (sx[i] + sx[i - 1]) * dt
-            vy[i] = vy[i - 1] + 0.5 * (sy[i] + sy[i - 1]) * dt
+            val dt = tt[i] - tt[i - 1]
+            vx[i] = vx[i - 1] + 0.5 * (ax[from + i] + ax[from + i - 1]) * dt
+            vy[i] = vy[i - 1] + 0.5 * (ay[from + i] + ay[from + i - 1]) * dt
         }
         // The phone should be still when you let go, so whatever velocity is left is drift.
         // Remove it linearly over the gesture.
         val endVx = vx[n - 1]
         val endVy = vy[n - 1]
         for (i in 0 until n) {
-            val f = (t[i] - t[0]) / total
+            val f = (tt[i] - tt[0]) / total
             vx[i] -= endVx * f
             vy[i] -= endVy * f
         }
@@ -105,7 +147,7 @@ class MotionTracer(
         val out = ArrayList<Pt>(n)
         out.add(Pt(0f, 0f))
         for (i in 1 until n) {
-            val dt = t[i] - t[i - 1]
+            val dt = tt[i] - tt[i - 1]
             px += 0.5 * (vx[i] + vx[i - 1]) * dt
             py += 0.5 * (vy[i] + vy[i - 1]) * dt
             out.add(Pt(px.toFloat(), (-py).toFloat())) // device y is up; screen y is down

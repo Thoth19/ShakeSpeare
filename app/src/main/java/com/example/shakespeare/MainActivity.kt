@@ -21,11 +21,13 @@ import android.widget.Button
 import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
 
@@ -60,6 +62,7 @@ class MainActivity : Activity() {
         tracer = MotionTracer(this) { live -> traceView.points = live }
         tracer.mode = runCatching { MotionTracer.Mode.valueOf(prefs.getString("mode", "ACCEL")!!) }
             .getOrDefault(MotionTracer.Mode.ACCEL)
+        tracer.deadZone = prefs.getFloat("deadZone", 0.6f).toDouble()
         loadUserTemplates()
         setContentView(buildUi())
         updateModeButton()
@@ -134,6 +137,28 @@ class MainActivity : Activity() {
         }
         row1.addView(teachSpinner, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         root.addView(row1, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = 8.dp })
+
+        // Jitter filter: how hard you have to move before the accelerometer counts it (0.0–3.0 m/s²).
+        val filterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val filterLabel = TextView(this).apply { textSize = 13f; setTextColor(0xFF444444.toInt()) }
+        fun showFilter() { filterLabel.text = "Jitter filter: %.1f".format(tracer.deadZone) }
+        showFilter()
+        filterRow.addView(filterLabel, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        filterRow.addView(SeekBar(this).apply {
+            max = 30
+            progress = (tracer.deadZone * 10).roundToInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, value: Int, fromUser: Boolean) {
+                    tracer.deadZone = value / 10.0
+                    showFilter()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) = Unit
+                override fun onStopTrackingTouch(sb: SeekBar) {
+                    prefs.edit().putFloat("deadZone", tracer.deadZone.toFloat()).apply()
+                }
+            })
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        root.addView(filterRow)
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row2.addView(smallButton("Cheat sheet") { showCheatSheet() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
