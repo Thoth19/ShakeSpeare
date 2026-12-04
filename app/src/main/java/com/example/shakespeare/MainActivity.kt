@@ -71,13 +71,16 @@ class MainActivity : Activity() {
         if (!tracer.hasSensor(MotionTracer.Mode.ACCEL)) status.text = "No linear-acceleration sensor found 😢"
     }
 
+    override fun onResume() {
+        super.onResume()
+        tracer.startListening()
+    }
+
     override fun onPause() {
         super.onPause()
-        if (gestureActive) {
-            tracer.stop()
-            gestureActive = false
-            holdButton.text = HOLD_TEXT
-        }
+        tracer.stopListening()
+        gestureActive = false
+        holdButton.text = HOLD_TEXT
     }
 
     // ---------------------------------------------------------------- UI
@@ -217,7 +220,7 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- gestures
 
     private fun beginGesture() {
-        if (gestureActive) return
+        if (gestureActive || tracer.busy) return
         if (!tracer.start()) {
             status.text = "This phone has no sensor for that mode."
             return
@@ -231,10 +234,12 @@ class MainActivity : Activity() {
     private fun endGesture() {
         if (!gestureActive) return
         gestureActive = false
-        val trace = tracer.stop()
-        holdButton.text = HOLD_TEXT
-        traceView.points = trace
-        handleTrace(trace)
+        holdButton.text = "…"
+        tracer.finish { trace ->
+            holdButton.text = HOLD_TEXT
+            traceView.points = trace
+            handleTrace(trace)
+        }
     }
 
     private fun handleTrace(trace: List<Pt>) {
@@ -253,6 +258,7 @@ class MainActivity : Activity() {
         val matches = Recognizer.recognize(trace, Templates.builtIn + userTemplates)
         if (matches.isEmpty()) return fail(failQuips.random())
         val best = matches[0]
+        android.util.Log.d("ShakeRaw", "GUESS ${matches.take(5).joinToString { "${it.label}=${pct(it.score)}" }}")
         when (best.label) {
             Templates.BACKSPACE -> if (typed.isNotEmpty()) typed.setLength(typed.length - 1)
             else -> typed.append(best.label)
