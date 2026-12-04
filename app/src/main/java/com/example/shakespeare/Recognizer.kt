@@ -10,7 +10,11 @@ import kotlin.math.sin
  * A stripped-down "$1 Unistroke Recognizer" (Wobbrock et al.), tweaked for letters:
  *  - scaling is uniform (so "I" stays a line instead of being stretched into a blob),
  *  - only small rotations are tried (an upside-down "M" is a "W", after all),
- *  - stroke direction matters (that's how space and delete differ).
+ *  - stroke direction matters (that's how space and delete differ),
+ *  - points are compared with dynamic time warping, so a stroke drawn a bit short or long
+ *    (very common with the accelerometer) doesn't throw off everything after it,
+ *  - space/delete only count if the trace really is close to a straight line, because messy
+ *    traces otherwise love to match a line, and deleting by accident is the worst outcome.
  */
 object Recognizer {
     const val N = 64
@@ -38,9 +42,11 @@ object Recognizer {
     fun recognize(raw: List<Pt>, templates: List<Template>): List<Match> {
         val candidate = normalize(raw) ?: return emptyList()
         val rotations = ANGLES.map { rotate(candidate, it) }
+        val lineLike = dist(candidate.first(), candidate.last()) / pathLength(candidate) > 0.8f
         val best = HashMap<Char, Float>()
         for (t in templates) {
-            val d = rotations.minOf { pathDistance(it, t.points) }
+            if ((t.label == Templates.SPACE || t.label == Templates.BACKSPACE) && !lineLike) continue
+            val d = rotations.minOf { dtwDistance(it, t.points) }
             best[t.label] = min(best[t.label] ?: Float.MAX_VALUE, d)
         }
         return best.map { (label, d) -> Match(label, max(0f, 1f - d / 0.5f)) }
@@ -88,10 +94,20 @@ object Recognizer {
         return pts.map { Pt(it.x * c - it.y * s, it.x * s + it.y * c) }
     }
 
-    private fun pathDistance(a: List<Pt>, b: List<Pt>): Float {
-        val n = min(a.size, b.size)
-        var sum = 0f
-        for (i in 0 until n) sum += dist(a[i], b[i])
-        return sum / n
+    /** Dynamic time warping within a band; scaled to be comparable to a mean point distance. */
+    private fun dtwDistance(a: List<Pt>, b: List<Pt>, band: Int = 12): Float {
+        val n = a.size
+        val m = b.size
+        val inf = Float.MAX_VALUE / 4
+        var prev = FloatArray(m + 1) { inf }.also { it[0] = 0f }
+        var cur = FloatArray(m + 1)
+        for (i in 1..n) {
+            cur.fill(inf)
+            for (j in max(1, i - band)..min(m, i + band)) {
+                cur[j] = dist(a[i - 1], b[j - 1]) + min(prev[j], min(cur[j - 1], prev[j - 1]))
+            }
+            val tmp = prev; prev = cur; cur = tmp
+        }
+        return prev[m] / (n + m)
     }
 }

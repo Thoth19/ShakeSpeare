@@ -25,6 +25,9 @@ import kotlin.math.min
  *      the sensor would otherwise miss the start of the first stroke);
  *    - after release we keep recording until the phone actually stops (or a timeout).
  *   Remaining drift is removed by forcing the velocity to end at zero.
+ *   Wrists twist while drawing, which would mix "sideways" and "up" in the phone's own axes,
+ *   so each reading is rotated (using the game rotation vector) back into the frame the phone
+ *   had at the start of the gesture.
  *
  * GYRO: the "cheat" way. Treat the phone like a laser pointer aimed out the back camera and
  *   integrate the rotation rate once, over exactly the time the button is held.
@@ -37,7 +40,8 @@ class MotionTracer(
     enum class Mode { ACCEL, GYRO }
     private enum class State { IDLE, RECORDING, FINISHING }
 
-    private class Sample(val t: Long, val x: Double, val y: Double)
+    /** x/y are in device axes; world/rot (accel mode, when orientation is known) allow undoing tilt. */
+    private class Sample(val t: Long, val x: Double, val y: Double, val world: DoubleArray?, val rot: FloatArray?)
 
     private val sensorManager = context.getSystemService(SensorManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
@@ -58,6 +62,7 @@ class MotionTracer(
     private var pressNs = 0L
     private var releaseNs = 0L
     private var onDone: ((List<Pt>) -> Unit)? = null
+    private var latestRot: FloatArray? = null
 
     val busy get() = state != State.IDLE
 
@@ -75,8 +80,14 @@ class MotionTracer(
         if (listening) return
         val sensor = sensorFor(mode) ?: return
         samples.clear()
+        latestRot = null
         listening = true
         sensorManager.registerListener(this, sensor, SAMPLE_PERIOD_US)
+        if (mode == Mode.ACCEL) {
+            sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)?.let {
+                sensorManager.registerListener(this, it, SAMPLE_PERIOD_US)
+            }
+        }
     }
 
     /** Call from onPause. Abandons any gesture in progress. */
@@ -108,7 +119,20 @@ class MotionTracer(
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        samples.add(Sample(event.timestamp, event.values[0].toDouble(), event.values[1].toDouble()))
+        if (event.sensor.type == Sensor.TYPE_GAME_ROTATION_VECTOR) {
+            val r = FloatArray(9)
+            SensorManager.getRotationMatrixFromVector(r, event.values)
+            latestRot = r
+            return
+        }
+        val x = event.values[0].toDouble()
+        val y = event.values[1].toDouble()
+        val r = if (mode == Mode.ACCEL) latestRot else null
+        val world = r?.let {
+            val z = event.values[2].toDouble()
+            DoubleArray(3) { j -> it[j * 3] * x + it[j * 3 + 1] * y + it[j * 3 + 2] * z }
+        }
+        samples.add(Sample(event.timestamp, x, y, world, r))
         when (state) {
             State.IDLE -> {
                 // Keep only the last second of history.
@@ -185,19 +209,51 @@ class MotionTracer(
         Mode.GYRO -> integrateGyro(w)
     }
 
+    /**
+     * Acceleration along the x/y axes the phone had at the start of the window (undoing any
+     * twisting during the gesture). Falls back to raw device axes if orientation is unknown.
+     */
+    private fun planar(w: List<Sample>): Pair<DoubleArray, DoubleArray> {
+        val r0 = w.firstOrNull { it.rot != null }?.rot
+        val px = DoubleArray(w.size)
+        val py = DoubleArray(w.size)
+        for ((i, s) in w.withIndex()) {
+            val g = s.world
+            if (r0 == null || g == null) { px[i] = s.x; py[i] = s.y; continue }
+            // device0 = R0ᵀ · world
+            px[i] = r0[0] * g[0] + r0[3] * g[1] + r0[6] * g[2]
+            py[i] = r0[1] * g[0] + r0[4] * g[1] + r0[7] * g[2]
+        }
+        return px to py
+    }
+
+    /** Largest angle (degrees) the phone turned away from its starting orientation. */
+    private fun maxTwistDeg(w: List<Sample>): Double {
+        val r0 = w.firstOrNull { it.rot != null }?.rot ?: return -1.0
+        var worst = 0.0
+        for (s in w) {
+            val r = s.rot ?: continue
+            var tr = 0.0 // trace(R0ᵀ R)
+            for (k in 0 until 9) tr += r0[k] * r[k]
+            worst = max(worst, Math.toDegrees(kotlin.math.acos(((tr - 1) / 2).coerceIn(-1.0, 1.0))))
+        }
+        return worst
+    }
+
     private fun integrateAccel(w: List<Sample>): List<Pt> {
         if (w.size < 3) return emptyList()
         val t = DoubleArray(w.size) { (w[it].t - w[0].t) / 1e9 }
+        val (ix, iy) = planar(w)
 
         // 1. Low-pass (exponential moving average, ~30 ms) to smooth out tiny vibrations.
         val tau = 0.03
         val fx = DoubleArray(w.size)
         val fy = DoubleArray(w.size)
-        fx[0] = w[0].x; fy[0] = w[0].y
+        fx[0] = ix[0]; fy[0] = iy[0]
         for (i in 1 until w.size) {
             val alpha = (t[i] - t[i - 1]) / (tau + t[i] - t[i - 1])
-            fx[i] = fx[i - 1] + alpha * (w[i].x - fx[i - 1])
-            fy[i] = fy[i - 1] + alpha * (w[i].y - fy[i - 1])
+            fx[i] = fx[i - 1] + alpha * (ix[i] - fx[i - 1])
+            fy[i] = fy[i - 1] + alpha * (iy[i] - fy[i - 1])
         }
 
         // 2. Find the real strokes, relative to how hard *this* gesture moved: anything above a
@@ -274,9 +330,13 @@ class MotionTracer(
     private fun logRaw(w: List<Sample>) {
         if (w.isEmpty()) return
         val t0 = w[0].t
+        val (cx, cy) = if (mode == Mode.ACCEL) planar(w) else DoubleArray(w.size) { w[it].x } to DoubleArray(w.size) { w[it].y }
         val sb = StringBuilder("RAW ").append(mode.name).append(' ')
-        sb.append("press=%.4f,release=%.4f ".format(Locale.US, (pressNs - t0) / 1e9, (releaseNs - t0) / 1e9))
-        for (s in w) sb.append("%.4f,%.3f,%.3f;".format(Locale.US, (s.t - t0) / 1e9, s.x, s.y))
+        sb.append("press=%.4f,release=%.4f,twist=%.1f,dead=%.1f ".format(
+            Locale.US, (pressNs - t0) / 1e9, (releaseNs - t0) / 1e9, maxTwistDeg(w), deadZone))
+        for ((i, s) in w.withIndex()) {
+            sb.append("%.4f,%.3f,%.3f,%.3f,%.3f;".format(Locale.US, (s.t - t0) / 1e9, s.x, s.y, cx[i], cy[i]))
+        }
         sb.chunked(3000).forEachIndexed { i, part -> Log.d("ShakeRaw", "$i|$part") }
         Log.d("ShakeRaw", "END")
     }
